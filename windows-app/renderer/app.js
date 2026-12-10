@@ -190,30 +190,119 @@ async function getTargetFolderId() {
   return ensureOwnedFolder();
 }
 
-async function uploadFileToDrive(blob, filename, folderId) {
+async function initiateResumableUpload(filename, mimeType, folderId) {
+  const token = await getAccessToken();
   const metadata = { name: filename, parents: [folderId] };
-  const boundary = "-------watermarkapp" + Math.random().toString(16).slice(2);
-  const delimiter = `\r\n--${boundary}\r\n`;
-  const closeDelim = `\r\n--${boundary}--`;
-  const metaPart = `Content-Type: application/json; charset=UTF-8\r\n\r\n${JSON.stringify(metadata)}`;
-  const mediaHeader = `Content-Type: ${blob.type}\r\n\r\n`;
-  const bodyBlob = new Blob(
-    [delimiter, metaPart, delimiter, mediaHeader, blob, closeDelim],
-    { type: `multipart/related; boundary=${boundary}` }
-  );
-  const resp = await driveFetch(
-    "https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,name,webViewLink",
+  const resp = await fetch(
+    "https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&fields=id,name,webViewLink",
     {
       method: "POST",
-      headers: { "Content-Type": `multipart/related; boundary=${boundary}` },
-      body: bodyBlob,
+      headers: {
+        Authorization: `Bearer ${token}`,
+        "Content-Type": "application/json; charset=UTF-8",
+        "X-Upload-Content-Type": mimeType,
+      },
+      body: JSON.stringify(metadata),
     }
   );
-  if (!resp.ok) {
-    const text = await resp.text().catch(() => "");
-    throw new Error(`Upload failed (${resp.status}): ${text.slice(0, 200)}`);
+  if (resp.status === 401) {
+    accessToken = null;
+    tokenExpiry = 0;
+    const retryToken = await getAccessToken();
+    const retry = await fetch(
+      "https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&fields=id,name,webViewLink",
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${retryToken}`,
+          "Content-Type": "application/json; charset=UTF-8",
+          "X-Upload-Content-Type": mimeType,
+        },
+        body: JSON.stringify(metadata),
+      }
+    );
+    if (!retry.ok) throw new Error(`Resumable init failed (${retry.status})`);
+    return retry.headers.get("Location");
   }
-  return resp.json();
+  if (!resp.ok) throw new Error(`Resumable init failed (${resp.status})`);
+  return resp.headers.get("Location");
+}
+
+async function uploadBlobToSession(sessionUri, blob) {
+  const resp = await fetch(sessionUri, {
+    method: "PUT",
+    headers: {
+      "Content-Length": blob.size,
+      "Content-Type": blob.type,
+    },
+    body: blob,
+  });
+  if (resp.ok || resp.status === 200 || resp.status === 201) return resp.json();
+  if (resp.status >= 500 || resp.status === 408) {
+    throw Object.assign(new Error(`Upload interrupted (${resp.status})`), { retryable: true });
+  }
+  const text = await resp.text().catch(() => "");
+  throw new Error(`Upload failed (${resp.status}): ${text.slice(0, 200)}`);
+}
+
+async function resumeUpload(sessionUri, blob) {
+  const probe = await fetch(sessionUri, {
+    method: "PUT",
+    headers: { "Content-Range": `bytes */${blob.size}` },
+  });
+  if (probe.ok || probe.status === 200 || probe.status === 201) return probe.json();
+  if (probe.status === 404) return null;
+  if (probe.status === 308) {
+    const range = probe.headers.get("Range");
+    const sent = range ? parseInt(range.split("-")[1], 10) + 1 : 0;
+    const remaining = blob.slice(sent);
+    const resp = await fetch(sessionUri, {
+      method: "PUT",
+      headers: {
+        "Content-Range": `bytes ${sent}-${blob.size - 1}/${blob.size}`,
+        "Content-Type": blob.type,
+      },
+      body: remaining,
+    });
+    if (resp.ok || resp.status === 200 || resp.status === 201) return resp.json();
+    throw Object.assign(new Error(`Resume failed (${resp.status})`), { retryable: true });
+  }
+  throw new Error(`Resume probe failed (${probe.status})`);
+}
+
+function wait(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function uploadFileToDrive(blob, filename, folderId) {
+  const MAX_RETRIES = 5;
+  let sessionUri = await initiateResumableUpload(filename, blob.type, folderId);
+  let lastError;
+
+  for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
+    try {
+      if (attempt === 0) {
+        return await uploadBlobToSession(sessionUri, blob);
+      } else {
+        log(`Retrying upload "${filename}" (attempt ${attempt + 1}/${MAX_RETRIES + 1})…`, "warn");
+        const resumed = await resumeUpload(sessionUri, blob);
+        if (resumed) return resumed;
+        sessionUri = await initiateResumableUpload(filename, blob.type, folderId);
+        return await uploadBlobToSession(sessionUri, blob);
+      }
+    } catch (err) {
+      lastError = err;
+      if (!err.retryable && attempt > 0) throw err;
+      const delay = Math.min(1000 * Math.pow(2, attempt) + Math.random() * 1000, 30000);
+      if (!navigator.onLine) {
+        log(`Offline — waiting for connection to retry "${filename}"…`, "warn");
+        await new Promise((resolve) => window.addEventListener("online", resolve, { once: true }));
+      } else {
+        await wait(delay);
+      }
+    }
+  }
+  throw lastError;
 }
 
 /* ---- Watermark rendering ---- */
@@ -333,6 +422,7 @@ function statusLabel(status) {
     case "uploading": return "Uploading…";
     case "done": return "Uploaded";
     case "error": return "Failed";
+    case "waiting": return "Waiting for network…";
     default: return status;
   }
 }
@@ -360,6 +450,15 @@ async function processQueue() {
 
   for (const item of uploadQueue) {
     if (item.status === "done") continue;
+
+    if (!navigator.onLine) {
+      item.status = "waiting";
+      renderQueue();
+      log(`Offline — pausing queue, will resume when connection returns.`, "warn");
+      await new Promise((resolve) => window.addEventListener("online", resolve, { once: true }));
+      log(`Back online — resuming uploads.`, "success");
+    }
+
     item.status = "uploading";
     renderQueue();
 
@@ -373,10 +472,12 @@ async function processQueue() {
       const uploadName = `${baseName}-watermarked.${ext}`;
       const result = await uploadFileToDrive(blob, uploadName, folderId);
       item.status = "done";
+      item.retries = 0;
       const sizeKb = Math.round(blob.size / 1024);
       log(`Uploaded "${result.name}" (${sizeKb} KB)`, "success");
     } catch (err) {
       item.status = "error";
+      item.retries = (item.retries || 0) + 1;
       log(`Upload failed "${item.filename}": ${err.message}`, "error");
     }
     renderQueue();
@@ -573,6 +674,30 @@ function wireEvents() {
   });
 }
 
+function updateConnectivityStatus() {
+  const pill = el("connectivityStatus");
+  if (!pill) return;
+  if (navigator.onLine) {
+    pill.textContent = "Online";
+    pill.className = "status-pill status-online";
+  } else {
+    pill.textContent = "Offline";
+    pill.className = "status-pill status-offline";
+  }
+}
+
+function retryFailedUploads() {
+  const hasFailedItems = uploadQueue.some((item) => item.status === "error");
+  if (hasFailedItems && !isProcessingQueue) {
+    log("Connection restored — retrying failed uploads…", "success");
+    uploadQueue.forEach((item) => {
+      if (item.status === "error") item.status = "pending";
+    });
+    renderQueue();
+    processQueue();
+  }
+}
+
 function init() {
   wireEvents();
   renderQueue();
@@ -580,6 +705,16 @@ function init() {
   if (settings.sourcePath) el("sourcePathInput").value = settings.sourcePath;
   if (settings.destPath) el("destPathInput").value = settings.destPath;
   refreshStartButton();
+
+  updateConnectivityStatus();
+  window.addEventListener("online", () => {
+    updateConnectivityStatus();
+    retryFailedUploads();
+  });
+  window.addEventListener("offline", () => {
+    updateConnectivityStatus();
+    log("Network connection lost.", "warn");
+  });
 
   // Auto sign-in if we have a refresh token
   if (settings.refreshToken) {

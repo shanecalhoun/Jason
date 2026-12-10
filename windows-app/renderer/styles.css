@@ -78,6 +78,8 @@ body {
 .status-signed-out { background: #ffffff15; color: var(--muted); }
 .status-idle { background: #ffffff15; color: var(--muted); }
 .status-active { background: #22c55e33; color: var(--success); }
+.status-online { background: #22c55e33; color: var(--success); }
+.status-offline { background: #ef444433; color: var(--danger); }
 
 /* Layout */
 main { padding: 16px 20px; display: flex; flex-direction: column; gap: 16px; }
@@ -128,6 +130,7 @@ main { padding: 16px 20px; display: flex; flex-direction: column; gap: 16px; }
 .badge.uploading { background: #4f8cff33; color: var(--accent); }
 .badge.done { background: #22c55e33; color: var(--success); }
 .badge.error { background: #ef444433; color: var(--danger); }
+.badge.waiting { background: #eab30833; color: var(--warn); }
 
 /* Log */
 .log-list {
