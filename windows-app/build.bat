@@ -10,6 +10,7 @@ if errorlevel 1 (
 )
 echo.
 echo Building installer...
+set CSC_IDENTITY_AUTO_DISCOVERY=false
 call npx electron-builder --win nsis
 if errorlevel 1 (
     echo ERROR: Build failed.
