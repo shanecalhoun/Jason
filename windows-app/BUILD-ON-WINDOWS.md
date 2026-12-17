@@ -1,6 +1,9 @@
 # Building the Windows Installer
 
-Run these commands on a Windows machine with Node.js installed (https://nodejs.org):
+Requires Node.js 22.12 or newer (the current LTS from https://nodejs.org is fine).
+Check with `node -v`.
+
+Run `build.bat`, or these commands in this folder:
 
 ```
 npm install
