@@ -630,14 +630,28 @@ function wireEvents() {
   });
 
   el("saveSettingsBtn").addEventListener("click", () => {
+    // Only drop the saved Google login when something auth-related changed.
+    // Folder names/IDs, watermark and output settings don't affect the token.
+    const prevAuth = {
+      clientId: settings.clientId,
+      clientSecret: settings.clientSecret,
+      scope: currentScope(),
+    };
     readSettingsFromForm();
-    accessToken = null;
-    tokenExpiry = 0;
-    settings.refreshToken = "";
-    setSignedIn(false);
+    const authChanged =
+      prevAuth.clientId !== settings.clientId ||
+      prevAuth.clientSecret !== settings.clientSecret ||
+      prevAuth.scope !== currentScope();
+
+    if (authChanged) {
+      accessToken = null;
+      tokenExpiry = 0;
+      settings.refreshToken = "";
+      setSignedIn(false);
+    }
     saveSettings();
     el("settingsModal").classList.add("hidden");
-    log("Settings saved. Please sign in again.");
+    log(authChanged ? "Settings saved. Please sign in again." : "Settings saved.");
   });
 
   el("selectSourceBtn").addEventListener("click", async () => {
