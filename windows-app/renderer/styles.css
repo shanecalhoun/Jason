@@ -127,6 +127,7 @@ main { padding: 16px 20px; display: flex; flex-direction: column; gap: 16px; }
   font-weight: 600;
 }
 .badge.pending { background: #eab30833; color: var(--warn); }
+.badge.encoding { background: #4f8cff33; color: var(--accent); }
 .badge.uploading { background: #4f8cff33; color: var(--accent); }
 .badge.done { background: #22c55e33; color: var(--success); }
 .badge.error { background: #ef444433; color: var(--danger); }

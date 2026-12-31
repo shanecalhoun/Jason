@@ -28,6 +28,7 @@ const defaultSettings = {
   outputFormat: "image/jpeg",
   outputQuality: 82,
   maxDimension: 2048,
+  videoPreset: "smallest",
   autoUpload: true,
   sourcePath: "",
   destPath: "",
@@ -353,19 +354,60 @@ async function renderWatermarkedCanvas(sourceImg) {
   canvas.height = height;
   const ctx = canvas.getContext("2d");
   ctx.drawImage(sourceImg, 0, 0, width, height);
+  await drawWatermark(ctx);
+  return canvas;
+}
 
+// Video previews get a big see-through logo mid-frame so it can't be cropped out.
+const VIDEO_LOGO = { widthPct: 65, maxHeightPct: 75, opacityPct: 60 };
+
+// Finds the visible artwork, ignoring any transparent border in the logo file.
+function visibleBounds(img) {
+  const w = img.naturalWidth;
+  const h = img.naturalHeight;
+  const canvas = document.createElement("canvas");
+  canvas.width = w;
+  canvas.height = h;
+  const ctx = canvas.getContext("2d");
+  ctx.drawImage(img, 0, 0);
+  const { data } = ctx.getImageData(0, 0, w, h);
+  let left = w, top = h, right = -1, bottom = -1;
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      if (data[(y * w + x) * 4 + 3] < 16) continue;
+      if (x < left) left = x;
+      if (x > right) right = x;
+      if (y < top) top = y;
+      if (y > bottom) bottom = y;
+    }
+  }
+  if (right < 0) throw new Error("The logo image is completely transparent.");
+  return { x: left, y: top, w: right - left + 1, h: bottom - top + 1 };
+}
+
+// forVideo: use the large centered logo, and fail rather than carry on without it.
+async function drawWatermark(ctx, { marginScale = 1, forVideo = false } = {}) {
+  const { canvas } = ctx;
   if (settings.logoEnabled) {
     try {
       const logoImg = await getLogoImageElement();
-      const targetW = canvas.width * (settings.logoScalePct / 100);
-      const ratio = logoImg.naturalHeight / logoImg.naturalWidth;
+      const crop = forVideo ? visibleBounds(logoImg) : null;
+      const ratio = crop ? crop.h / crop.w : logoImg.naturalHeight / logoImg.naturalWidth;
+      const targetW = forVideo
+        ? Math.min(canvas.width * (VIDEO_LOGO.widthPct / 100), (canvas.height * (VIDEO_LOGO.maxHeightPct / 100)) / ratio)
+        : canvas.width * (settings.logoScalePct / 100);
       const targetH = targetW * ratio;
-      const pos = positionFor(settings.logoPosition, canvas.width, canvas.height, targetW, targetH, settings.logoMarginPx);
+      const pos = positionFor(forVideo ? "center" : settings.logoPosition, canvas.width, canvas.height, targetW, targetH, settings.logoMarginPx * marginScale);
       ctx.save();
-      ctx.globalAlpha = settings.logoOpacityPct / 100;
-      ctx.drawImage(logoImg, pos.x, pos.y, targetW, targetH);
+      ctx.globalAlpha = (forVideo ? VIDEO_LOGO.opacityPct : settings.logoOpacityPct) / 100;
+      if (crop) {
+        ctx.drawImage(logoImg, crop.x, crop.y, crop.w, crop.h, pos.x, pos.y, targetW, targetH);
+      } else {
+        ctx.drawImage(logoImg, pos.x, pos.y, targetW, targetH);
+      }
       ctx.restore();
     } catch (e) {
+      if (forVideo) throw new Error(`Could not add the logo watermark: ${e.message || "logo image did not load"}`);
       console.error("Logo watermark failed", e);
     }
   }
@@ -378,14 +420,41 @@ async function renderWatermarkedCanvas(sourceImg) {
     ctx.fillStyle = settings.textColor;
     ctx.textBaseline = "top";
     const metrics = ctx.measureText(settings.textContent);
-    const pos = positionFor(settings.textPosition, canvas.width, canvas.height, metrics.width, fontSize * 1.2, settings.textMarginPx);
+    const pos = positionFor(settings.textPosition, canvas.width, canvas.height, metrics.width, fontSize * 1.2, settings.textMarginPx * marginScale);
     ctx.shadowColor = "rgba(0,0,0,0.5)";
     ctx.shadowBlur = fontSize * 0.08;
     ctx.fillText(settings.textContent, pos.x, pos.y);
     ctx.restore();
   }
+}
 
-  return canvas;
+async function renderPhoto(item) {
+  const dataUrl = await window.electronAPI.readFileAsDataUrl(item.filePath);
+  const sourceImg = await loadImage(dataUrl);
+  const canvas = await renderWatermarkedCanvas(sourceImg);
+  const blob = await canvasToBlob(canvas, settings.outputFormat, settings.outputQuality);
+  return { blob, ext: settings.outputFormat === "image/png" ? "png" : "jpg" };
+}
+
+// Small watermarked copy for customers; the original stays in the destination folder.
+async function renderVideoPreview(item) {
+  const { filePath, id } = item;
+  const presetName = settings.videoPreset;
+  if (!settings.logoEnabled && !(settings.textEnabled && settings.textContent)) {
+    log(`No watermark is enabled in Settings — "${item.filename}" will have none.`, "warn");
+  }
+  const { width, height } = await window.electronAPI.getVideoPreviewSize({ filePath, presetName });
+  const canvas = document.createElement("canvas");
+  canvas.width = width;
+  canvas.height = height;
+  // Margins are set in photo pixels, so shrink them to match the smaller frame.
+  const marginScale = Math.max(width, height) / (settings.maxDimension || 2048);
+  await drawWatermark(canvas.getContext("2d"), { marginScale, forVideo: true });
+  const overlay = await canvasToBlob(canvas, "image/png", 100);
+  const bytes = await window.electronAPI.makeVideoPreview({
+    id, filePath, presetName, overlayPng: await overlay.arrayBuffer(),
+  });
+  return { blob: new Blob([bytes], { type: "video/mp4" }), ext: "mp4" };
 }
 
 function canvasToBlob(canvas, type, qualityPct) {
@@ -410,14 +479,15 @@ function renderQueue() {
     row.className = "queue-item";
     row.innerHTML = `
       <span class="filename">${item.filename}</span>
-      <span class="badge ${item.status}">${statusLabel(item.status)}</span>
+      <span class="badge ${item.status}">${statusLabel(item)}</span>
     `;
     container.appendChild(row);
   });
 }
 
-function statusLabel(status) {
+function statusLabel({ status, progress }) {
   switch (status) {
+    case "encoding": return `Watermarking… ${progress || 0}%`;
     case "pending": return "Pending";
     case "uploading": return "Uploading…";
     case "done": return "Uploaded";
@@ -463,15 +533,21 @@ async function processQueue() {
     renderQueue();
 
     try {
-      const dataUrl = await window.electronAPI.readFileAsDataUrl(item.filePath);
-      const sourceImg = await loadImage(dataUrl);
-      const canvas = await renderWatermarkedCanvas(sourceImg);
-      const blob = await canvasToBlob(canvas, settings.outputFormat, settings.outputQuality);
-      const ext = settings.outputFormat === "image/png" ? "png" : "jpg";
+      if (item.isVideo && !item.rendered) {
+        item.status = "encoding";
+        item.progress = 0;
+        renderQueue();
+        // Kept until uploaded, so a failed upload doesn't mean encoding again.
+        item.rendered = await renderVideoPreview(item);
+        item.status = "uploading";
+        renderQueue();
+      }
+      const { blob, ext } = item.rendered || (await renderPhoto(item));
       const baseName = item.filename.replace(/\.[^.]+$/, "");
       const uploadName = `${baseName}-watermarked.${ext}`;
       const result = await uploadFileToDrive(blob, uploadName, folderId);
       item.status = "done";
+      item.rendered = null;
       item.retries = 0;
       const sizeKb = Math.round(blob.size / 1024);
       log(`Uploaded "${result.name}" (${sizeKb} KB)`, "success");
@@ -546,6 +622,7 @@ function populateSettingsForm() {
   el("outputFormatSelect").value = settings.outputFormat;
   el("outputQualityInput").value = settings.outputQuality;
   el("maxDimensionSelect").value = String(settings.maxDimension);
+  el("videoPresetSelect").value = settings.videoPreset;
   el("autoUploadChk").checked = settings.autoUpload;
   toggleFolderRows();
   updateRangeLabels();
@@ -586,6 +663,7 @@ function readSettingsFromForm() {
   settings.outputFormat = el("outputFormatSelect").value;
   settings.outputQuality = Number(el("outputQualityInput").value);
   settings.maxDimension = Number(el("maxDimensionSelect").value);
+  settings.videoPreset = el("videoPresetSelect").value;
   settings.autoUpload = el("autoUploadChk").checked;
 }
 
@@ -673,12 +751,19 @@ function wireEvents() {
   el("startBtn").addEventListener("click", startMonitoring);
   el("stopBtn").addEventListener("click", stopMonitoring);
 
+  window.electronAPI.onVideoProgress(({ id, pct }) => {
+    const item = uploadQueue.find((i) => i.id === id);
+    if (!item || item.status !== "encoding") return;
+    item.progress = pct;
+    renderQueue();
+  });
   window.electronAPI.onLog((msg, kind) => log(msg, kind));
-  window.electronAPI.onFileReady(({ filename, filePath }) => {
+  window.electronAPI.onFileReady(({ filename, filePath, isVideo }) => {
     uploadQueue.push({
       id: `${Date.now()}-${Math.random().toString(16).slice(2)}`,
       filename,
       filePath,
+      isVideo,
       status: "pending",
     });
     renderQueue();
