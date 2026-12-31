@@ -5,6 +5,7 @@ const fsp = fs.promises;
 const http = require("http");
 const crypto = require("crypto");
 const chokidar = require("chokidar");
+const video = require("./video");
 
 let mainWindow;
 let watcher = null;
@@ -28,6 +29,7 @@ function createWindow() {
 
 app.whenReady().then(createWindow);
 app.on("window-all-closed", () => app.quit());
+app.on("will-quit", () => video.stopAll());
 
 // ---- IPC handlers ----
 
@@ -75,20 +77,23 @@ ipcMain.handle("start-monitoring", async (_event, { sourcePath, destPath }) => {
 
   watcher.on("add", async (filePath) => {
     const filename = path.basename(filePath);
-    if (!isImageFile(filename)) {
-      mainWindow.webContents.send("log", `Skipped non-image: ${filename}`, "warn");
+    const isVideo = isVideoFile(filename);
+    if (!isVideo && !isImageFile(filename)) {
+      mainWindow.webContents.send("log", `Skipped (not a photo or video): ${filename}`, "warn");
       return;
     }
     const destFile = path.join(destPath, filename);
     mainWindow.webContents.send("log", `Detected: ${filename}`, "info");
 
     try {
-      await waitForFileReady(filePath);
-      await moveFile(filePath, destFile);
+      // Large videos can take a long time to finish copying in.
+      await waitForFileReady(filePath, isVideo ? 60 * 60 * 1000 : undefined);
+      const movedPath = await moveFile(filePath, destFile);
       mainWindow.webContents.send("log", `Moved: ${filename}`, "success");
       mainWindow.webContents.send("file-ready-for-upload", {
-        filename,
-        filePath: destFile,
+        filename: path.basename(movedPath),
+        filePath: movedPath,
+        isVideo,
       });
     } catch (err) {
       mainWindow.webContents.send("log", `Move failed (${filename}): ${err.message}`, "error");
@@ -121,6 +126,21 @@ ipcMain.handle("read-file-as-data-url", async (_event, filePath) => {
     "image/jpeg";
   return `data:${mime};base64,${buf.toString("base64")}`;
 });
+
+ipcMain.handle("get-video-preview-size", (_event, { filePath, presetName }) =>
+  video.getPreviewSize(filePath, presetName)
+);
+
+ipcMain.handle("make-video-preview", (event, { id, filePath, presetName, overlayPng }) =>
+  video.makePreview({
+    filePath,
+    presetName,
+    overlayPng,
+    onProgress: (pct) => {
+      if (!event.sender.isDestroyed()) event.sender.send("video-progress", { id, pct });
+    },
+  })
+);
 
 ipcMain.handle("open-folder", (_event, folderPath) => {
   shell.openPath(folderPath);
@@ -243,6 +263,14 @@ const IMAGE_EXTS = new Set([
   ".jpg", ".jpeg", ".png", ".gif", ".bmp", ".webp", ".tiff", ".tif",
 ]);
 
+const VIDEO_EXTS = new Set([
+  ".mp4", ".mov", ".m4v", ".avi", ".mts", ".m2ts", ".mkv", ".wmv", ".webm", ".mpg", ".mpeg", ".3gp",
+]);
+
+function isVideoFile(filename) {
+  return VIDEO_EXTS.has(path.extname(filename).toLowerCase());
+}
+
 function isImageFile(filename) {
   return IMAGE_EXTS.has(path.extname(filename).toLowerCase());
 }
@@ -253,10 +281,22 @@ async function waitForFileReady(filePath, maxWait = 30000) {
   while (Date.now() - start < maxWait) {
     try {
       const stat = await fsp.stat(filePath);
-      if (stat.size > 0 && stat.size === lastSize) return;
+      if (stat.size > 0 && stat.size === lastSize && !(await isLocked(filePath))) return;
       lastSize = stat.size;
     } catch {}
     await new Promise((r) => setTimeout(r, 500));
+  }
+}
+
+// Windows reports the full size as soon as a copy starts, so also check
+// whether another program still has the file open for writing.
+async function isLocked(filePath) {
+  try {
+    const handle = await fsp.open(filePath, "r+");
+    await handle.close();
+    return false;
+  } catch (err) {
+    return err.code === "EBUSY";
   }
 }
 
@@ -278,4 +318,5 @@ async function moveFile(src, dest) {
     await fsp.copyFile(src, destPath);
     await fsp.unlink(src);
   }
+  return destPath;
 }
